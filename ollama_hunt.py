@@ -713,7 +713,7 @@ def main():
     ap.add_argument("--host-keywords", default="",
                     help="comma-separated substrings to require in the hostname, "
                          "e.g. 'ollama,llm,ai'")
-    ap.add_argument("--max-age", type=float, default=14.0,
+    ap.add_argument("--max-age", type=float, default=28.0,
                     help="only findings seen in the last N days (0 disables)")
     ap.add_argument("--plaintext-only", action="store_true",
                     help="add -transport:tls; skip TLS-fronted instances")
@@ -771,7 +771,7 @@ def main():
     ap.add_argument("--min-gb", type=float, default=0.0,
                     help="skip leak hits whose summary reports less than N GB of "
                          "models (0 disables)")
-    ap.add_argument("--max-cands", type=int, default=400,
+    ap.add_argument("--max-cands", type=int, default=500,
                     help="probe at most N candidates, richest first (0 = no cap)")
     ap.add_argument("--shuffle", action="store_true",
                     help="randomise candidate order instead of richest-first")
@@ -784,9 +784,9 @@ def main():
                     help="disable the built-in unwanted list entirely")
 
     # probing
-    ap.add_argument("--prompt", default="What is the color of the sky?")
-    ap.add_argument("--max-wait", type=float, default=30.0)
-    ap.add_argument("--want", type=int, default=25)
+    ap.add_argument("--prompt", default="What is 20×5?")
+    ap.add_argument("--max-wait", type=float, default=45.0)
+    ap.add_argument("--want", type=int, default=250)
     ap.add_argument("--attempts", type=int, default=4,
                     help="max candidate models to try per host")
     ap.add_argument("--workers", type=int, default=16)
