@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 BASE = "https://leakix.net"
 DEFAULT_PORT = 11434
 DEFAULT_QUERY = "+plugin:OllamaPlugin"
-UA = "ollama-hunt/1.6"
+UA = "ollama-hunt/1.7"
 TLS_PORTS = (443, 8443, 9443)
 DEFAULT_DOMAIN_PORTS = (443, 11434)
 
@@ -46,6 +46,24 @@ UNWANTED_HINTS = (
     "orca-mini", "stablelm", "granite3.1-moe",
     "llama3.2:1b", "llama3.2:3b", "gemma:2b", "gemma2:2b", "phi3:mini",
     "qwen2.5:0.5b", "qwen2.5:1.5b", "deepseek-r1:1.5b", "deepseek-r1:7b",
+)
+
+# --full-hunt plan: (set, label, scope, query). Scope travels with the query so
+# banner/body searches always hit service scope and plugin hits leak scope.
+FULL_HUNT_QUERIES = (
+    ("plugin", "plugin", "leak", "+plugin:OllamaPlugin"),
+    ("banner", "root-banner", "service", '+http.body:"Ollama is running"'),
+    ("port", "port-plain", "service", "+port:11434 -transport:tls"),
+    ("api", "tags-params", "service", '+http.body:"parameter_size"'),
+    ("api", "version", "service", '+port:11434 +http.body:"version"'),
+    ("api", "tags-quant", "service", '+http.body:"quantization_level"'),
+    ("api", "tags-digest", "service",
+     '+http.body:"modified_at" +http.body:"digest"'),
+    ("port", "port-tls", "service", "+port:11434 +transport:tls"),
+    ("host", "hostname", "service", "+host:ollama"),
+    ("host", "cert", "service", '+ssl:"ollama"'),
+    ("frontend", "title-ollama", "service", '+http.title:"Ollama"'),
+    ("frontend", "title-openwebui", "service", '+http.title:"Open WebUI"'),
 )
 
 SSL_CTX = ssl.create_default_context()
@@ -315,6 +333,53 @@ def gather_leakix(key, scope, query, pages, pause, skip, min_gb, want,
     print(f"0 rows with the time filter, retrying: {fallback}", file=sys.stderr)
     return _gather_pages(key, scope, fallback, pages, pause, skip, min_gb, want,
                          debug, prefer_host)
+
+
+def build_full_hunt_plan(args):
+    sets = {s.strip().lower() for s in args.full_hunt_sets.split(",") if s.strip()}
+    if not sets:
+        sets = {q[0] for q in FULL_HUNT_QUERIES}
+    known = {q[0] for q in FULL_HUNT_QUERIES}
+    unknown = sets - known
+    if unknown:
+        print(f"unknown --full-hunt-sets: {','.join(sorted(unknown))}",
+              file=sys.stderr)
+    plan = [q for q in FULL_HUNT_QUERIES if q[0] in sets]
+    if args.query and args.query != DEFAULT_QUERY:
+        plan.insert(0, ("custom", "custom", args.scope, args.query))
+    return plan
+
+
+def full_hunt(args, skip):
+    plan = build_full_hunt_plan(args)
+    if not plan:
+        raise SystemExit("--full-hunt: empty plan, check --full-hunt-sets")
+    total = len(plan)
+    pages = args.full_hunt_pages
+    cands = {}
+    for i, (_set, label, scope, base) in enumerate(plan, 1):
+        if args.want and len(cands) >= args.want:
+            print(f"reached --want {args.want}, stop full hunt", file=sys.stderr)
+            break
+        query = build_query(args, base)
+        print(f"full-hunt [{i}/{total}] {label} (scope {scope}): {query}",
+              file=sys.stderr)
+        want = args.want - len(cands) if args.want else 0
+        got = gather_leakix(args.api_key, scope, query, pages, args.pause,
+                            skip | set(cands), args.min_gb, want, args.debug,
+                            args.prefer_host)
+        new = 0
+        for k, c in got.items():
+            if k in cands:
+                merge_cand(cands[k], c)
+            else:
+                cands[k] = c
+                new += 1
+        print(f"full-hunt [{i}/{total}] {label}: +{new} (pool {len(cands)})",
+              file=sys.stderr)
+        if i < total:
+            time.sleep(args.pause)
+    return cands
 
 
 def expand_targets(blocks, port):
@@ -592,8 +657,8 @@ def probe(cand, base, models, prompt, max_wait, attempts, min_params, num_ctx,
     return None
 
 
-def build_query(args):
-    q = args.query
+def build_query(args, base=None):
+    q = base if base is not None else args.query
     if args.plaintext_only:
         q += " -transport:tls"
     if args.max_age:
@@ -648,11 +713,11 @@ def main():
     ap.add_argument("--host-keywords", default="",
                     help="comma-separated substrings to require in the hostname, "
                          "e.g. 'ollama,llm,ai'")
-    ap.add_argument("--max-age", type=float, default=28.0,
+    ap.add_argument("--max-age", type=float, default=14.0,
                     help="only findings seen in the last N days (0 disables)")
     ap.add_argument("--plaintext-only", action="store_true",
                     help="add -transport:tls; skip TLS-fronted instances")
-    ap.add_argument("--pages", type=int, default=25)
+    ap.add_argument("--pages", type=int, default=20)
     ap.add_argument("--pause", type=float, default=1.2)
     ap.add_argument("--no-leakix", action="store_true",
                     help="skip LeakIX entirely; only use --domain / --cidr")
@@ -661,6 +726,18 @@ def main():
                          "(default)")
     ap.add_argument("--ip-only", action="store_true",
                     help="drop every candidate that has a domain key")
+
+    # full hunt
+    ap.add_argument("--full-hunt", action="store_true",
+                    help="run a preprogrammed list of widened queries across "
+                         "both scopes and merge the results; a custom -q is run "
+                         "first in addition to the list")
+    ap.add_argument("--full-hunt-sets",
+                    default="plugin,banner,api,port,host,frontend",
+                    help="comma list of query sets for --full-hunt: plugin, "
+                         "banner, api, port, host, frontend (default: all)")
+    ap.add_argument("--full-hunt-pages", type=int, default=4,
+                    help="pages per query in --full-hunt (default 4)")
 
     # domain targets
     ap.add_argument("--domain", action="append", default=[], metavar="DOMAIN",
@@ -694,7 +771,7 @@ def main():
     ap.add_argument("--min-gb", type=float, default=0.0,
                     help="skip leak hits whose summary reports less than N GB of "
                          "models (0 disables)")
-    ap.add_argument("--max-cands", type=int, default=0,
+    ap.add_argument("--max-cands", type=int, default=400,
                     help="probe at most N candidates, richest first (0 = no cap)")
     ap.add_argument("--shuffle", action="store_true",
                     help="randomise candidate order instead of richest-first")
@@ -707,9 +784,9 @@ def main():
                     help="disable the built-in unwanted list entirely")
 
     # probing
-    ap.add_argument("--prompt", default="What is 20×5?")
-    ap.add_argument("--max-wait", type=float, default=60.0)
-    ap.add_argument("--want", type=int, default=250)
+    ap.add_argument("--prompt", default="What is the color of the sky?")
+    ap.add_argument("--max-wait", type=float, default=30.0)
+    ap.add_argument("--want", type=int, default=25)
     ap.add_argument("--attempts", type=int, default=4,
                     help="max candidate models to try per host")
     ap.add_argument("--workers", type=int, default=16)
@@ -734,6 +811,8 @@ def main():
 
     if not args.no_leakix and not args.api_key:
         ap.error("no API key: export LEAKIX_KEY or pass --api-key")
+    if args.full_hunt and args.no_leakix:
+        print("--full-hunt ignored with --no-leakix", file=sys.stderr)
 
     domains = load_domains(args)
     if args.no_leakix and not args.cidr and not domains:
@@ -756,13 +835,16 @@ def main():
     cands = {}
 
     if not args.no_leakix:
-        query = build_query(args)
-        print(f"query: {query}  (scope {args.scope})", file=sys.stderr)
-        cands.update(
-            gather_leakix(args.api_key, args.scope, query, args.pages,
-                          args.pause, skip, args.min_gb, args.want, args.debug,
-                          args.prefer_host)
-        )
+        if args.full_hunt:
+            cands.update(full_hunt(args, skip))
+        else:
+            query = build_query(args)
+            print(f"query: {query}  (scope {args.scope})", file=sys.stderr)
+            cands.update(
+                gather_leakix(args.api_key, args.scope, query, args.pages,
+                              args.pause, skip, args.min_gb, args.want,
+                              args.debug, args.prefer_host)
+            )
 
     if domains:
         port_list = []
@@ -794,8 +876,8 @@ def main():
     print(f"candidates: {len(cands)} (domains {n_dom})", file=sys.stderr)
     if not cands:
         raise SystemExit(
-            "no candidates for: " + build_query(args) + chr(10)
-            + "try --debug, --max-age 0, or -q '+plugin:OllamaPlugin'"
+            "no candidates" + ("" if args.full_hunt else " for: " + build_query(args))
+            + chr(10) + "try --debug, --max-age 0, or --full-hunt"
         )
 
     if args.gather_only:
